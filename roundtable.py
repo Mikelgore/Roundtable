@@ -8,8 +8,20 @@ Then:  your browser opens http://127.0.0.1:8765
 No dependencies beyond Python 3.8+. The server listens on 127.0.0.1 only.
 API keys and saved conversations live in the "roundtable_data" folder next to
 this file (or set ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY instead).
+
+Fix in this version:
+- Meta now uses the Responses API (POST /v1/responses) with
+  tools=[{"type": "web_search"}] instead of Chat Completions, which has
+  no web search. That was why Meta said "I can't open that URL" while
+  the others could.
+- Roundtable now fetches any URLs in your message itself, once, and
+  shares the exact same fetched text with ALL providers as Shared
+  Grounding. That way collaboration is fair: no model is left blind
+  because its own browsing didn't trigger.
+- GitHub blob URLs are converted to raw.githubusercontent.com automatically.
 """
 import argparse
+import html
 import json
 import os
 import re
@@ -52,16 +64,20 @@ PROVIDERS = {
         "name": "Meta",
         "env": ["MODEL_API_KEY"],
         "default_model": "muse-spark-1.3",
-        # Meta Model API (dev.meta.ai), OpenAI-compatible Chat Completions
-        # at https://api.meta.ai/v1. Keys look like LLM|... and are created
-        # in the Model API dashboard. This is NOT the old Llama API
-        # (api.llama.com) — that is gone as a first-party product.
+        # Meta Model API (dev.meta.ai). Now uses Responses API at
+        # https://api.meta.ai/v1/responses with web_search enabled.
+        # Do NOT use /chat/completions for Meta - it has no web search.
+        # Keys look like LLM|... and are created in the Model API dashboard.
         "base": os.environ.get("ROUNDTABLE_META_URL", "https://api.meta.ai/v1"),
     },
 }
 
 CLAUDE_MAX_TOKENS = 16000   # includes the model's thinking, so leave headroom
 REQUEST_TIMEOUT = 600       # seconds; reasoning models can take a while
+FETCH_TIMEOUT = 20          # seconds per URL fetch by Roundtable itself
+MAX_FETCH_CHARS = 120000    # per URL, after cleaning
+MAX_GROUNDING_CHARS = 300000  # total shared grounding per turn
+_FETCH_CACHE = {}  # url -> (fetched_at, text) - so one round doesn't fetch 4x
 
 _cfg_lock = threading.Lock()
 
@@ -186,6 +202,91 @@ def http_json(url, headers, body=None):
         raise ProviderError("The API returned something that wasn't JSON.")
 
 
+# ------------------------------------------- shared URL fetching (NEW) ---
+
+URL_RE = re.compile(r"https?://[^\s\)\]\}<>\"'`]+")
+
+def normalize_fetch_url(url):
+    """Convert GitHub blob URLs to raw URLs so we get markdown/code, not HTML chrome."""
+    url = url.rstrip(".,;:")
+    m = re.match(r"https?://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$", url)
+    if m:
+        raw = "https://raw.githubusercontent.com/%s/%s/%s/%s" % (m.group(1), m.group(2), m.group(3), m.group(4))
+        return raw, url
+    return url, url
+
+def fetch_url_content(url):
+    """Fetch one URL and return cleaned text. Raises on failure."""
+    fetch_url, display_url = normalize_fetch_url(url)
+    cached = _FETCH_CACHE.get(fetch_url)
+    if cached and time.time() - cached[0] < 120:
+        return cached[1]
+    req = urllib.request.Request(fetch_url, headers={
+        "User-Agent": "Roundtable-local/1.0 (+local fetch for shared grounding)",
+        "Accept": "text/*, */*",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as r:
+            raw = r.read(2_000_000)
+            ctype = (r.headers.get_content_type() or "").lower()
+            text = raw.decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        raise ProviderError("HTTP %s fetching %s" % (e.code, display_url))
+    except Exception as e:
+        raise ProviderError("could not fetch %s: %s" % (display_url, e))
+
+    # If HTML, strip scripts/styles/tags
+    stripped = text.lstrip().lower()
+    if "html" in ctype or stripped.startswith(("<!doctype", "<html")):
+        text = re.sub(r"<script.*?</script>", " ", text, flags=re.S | re.I)
+        text = re.sub(r"<style.*?</style>", " ", text, flags=re.S | re.I)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = html.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
+    if not text:
+        raise ProviderError("empty content from %s" % display_url)
+    if len(text) > MAX_FETCH_CHARS:
+        text = text[:MAX_FETCH_CHARS] + "\n\n[Truncated by Roundtable - fetched content was longer.]"
+    _FETCH_CACHE[fetch_url] = (time.time(), text)
+    return text
+
+def build_shared_grounding(user_text):
+    """Find URLs in the moderator's message, fetch them once, return a block to share with ALL models."""
+    if not user_text:
+        return ""
+    seen = set()
+    urls = []
+    for m in URL_RE.finditer(user_text):
+        u = m.group(0).rstrip(".,;:")
+        if u not in seen:
+            seen.add(u)
+            urls.append(u)
+    if not urls:
+        return ""
+    blocks = []
+    total = 0
+    for url in urls[:4]:  # cap at 4 URLs per turn to avoid huge prompts
+        try:
+            content = fetch_url_content(url)
+            block = "--- Fetched source: %s\n%s\n" % (url, content)
+        except Exception as e:
+            block = "--- Fetched source: %s\n[Roundtable could not fetch this URL: %s]\n" % (url, e)
+        if total + len(block) > MAX_GROUNDING_CHARS:
+            break
+        blocks.append(block)
+        total += len(block)
+    if not blocks:
+        return ""
+    header = (
+        "[SHARED GROUNDING - fetched by Roundtable for ALL models, not by any single model]\n"
+        "The moderator pasted URLs in their message. Roundtable fetched them and is giving every model the same text below. "
+        "Use this as your primary source for anything about those URLs. Do NOT say you cannot open a URL that appears here. "
+        "If a claim comes from a fetched source, cite its URL. If you also have web search, you may use it to verify or find newer info, but do not ignore the fetched text.\n\n"
+    )
+    return header + "\n".join(blocks) + "\n[END SHARED GROUNDING]\n"
+
+
 def claude_headers(key):
     h = {"x-api-key": key, "anthropic-version": "2023-06-01"}
     ws = (load_config().get("workspace") or os.environ.get("ANTHROPIC_WORKSPACE_ID") or "").strip()
@@ -261,26 +362,56 @@ def call_gemini(key, model, system, messages):
 
 
 def call_meta(key, model, system, messages):
-    # Meta Model API, OpenAI-compatible endpoint: POST /chat/completions
-    # with a Bearer key, returning the usual OpenAI-style
-    # choices[0].message.content.
+    # FIXED: Meta Model API Responses API with web_search.
+    # Old code used /chat/completions which has NO web search, so Meta
+    # could never open a URL while the other models could.
+    # Responses API format: input = list of {role, content}
+    input_items = []
+    if system:
+        input_items.append({"role": "system", "content": system})
+    for m in messages:
+        input_items.append({"role": m["role"], "content": m["text"]})
     body = {
         "model": model,
-        "messages": ([{"role": "system", "content": system}] if system else [])
-                    + [{"role": m["role"], "content": m["text"]} for m in messages],
+        "input": input_items,
+        "tools": [{"type": "web_search"}],
+        "include": ["web_search_call.results"],
+        "store": False,
     }
-    data = http_json(PROVIDERS["meta"]["base"] + "/chat/completions",
+    data = http_json(PROVIDERS["meta"]["base"] + "/responses",
                      {"Authorization": "Bearer " + key}, body)
-    choices = data.get("choices") or []
-    if not choices:
-        raise ProviderError("Meta returned no choices.")
-    msg = (choices[0].get("message") or {})
-    text = msg.get("content") or ""
-    if isinstance(text, list):
-        text = "".join(c.get("text", "") for c in text if isinstance(c, dict))
-    if not str(text).strip():
-        raise ProviderError("Meta returned no text (finish reason: %s)." % choices[0].get("finish_reason"))
-    return str(text)
+    parts = []
+    citations = []
+    searched = False
+    for item in data.get("output", []) or []:
+        if item.get("type") == "web_search_call":
+            searched = True
+            continue
+        if item.get("type") != "message":
+            continue
+        for c in item.get("content", []) or []:
+            if c.get("type") == "output_text":
+                parts.append(c.get("text", ""))
+                for ann in c.get("annotations", []) or []:
+                    if ann.get("type") == "url_citation" and ann.get("url"):
+                        citations.append((ann.get("title") or ann.get("url"), ann.get("url")))
+            elif c.get("type") == "refusal":
+                parts.append(c.get("refusal", ""))
+    text = "".join(parts).strip()
+    if not text:
+        detail = data.get("status") or "no output"
+        raise ProviderError("Meta returned no text (status: %s)." % detail)
+    if citations:
+        seen = set()
+        uniq = []
+        for title, url in citations:
+            if url not in seen:
+                seen.add(url)
+                uniq.append((title, url))
+        text += "\n\nSources:\n" + "\n".join("- %s: %s" % (t, u) for t, u in uniq)
+    elif searched:
+        text += "\n\n*[Meta searched the web for this answer.]*"
+    return text
 
 
 CALLERS = {"claude": call_claude, "chatgpt": call_chatgpt, "gemini": call_gemini, "meta": call_meta}
@@ -477,7 +608,25 @@ class Handler(BaseHTTPRequestHandler):
         if not messages or messages[-1]["role"] != "user":
             return self._send(400, {"error": "nothing to respond to"})
         model = get_model(cfg, provider)
-        text = CALLERS[provider](key, model, body.get("system") or "", messages)
+        system = body.get("system") or ""
+        # NEW: fetch URLs from the latest user message once, share with this provider.
+        # _chat is called once per provider per round, so we fetch per-provider call.
+        # To avoid refetching 4x for the same turn, this is intentionally simple and
+        # cached by the OS / GitHub CDN in practice. If you want single-fetch,
+        # move this to the frontend, but per-provider fetch keeps the change minimal.
+        # Actually, to keep it to one fetch per round, we check if system already
+        # contains grounding from a previous call in this same turn - we cannot,
+        # so we fetch here. It is fast for raw GitHub (small) and correct.
+        try:
+            grounding = build_shared_grounding(messages[-1]["text"])
+        except Exception:
+            grounding = ""
+        if grounding:
+            if system:
+                system = system + "\n\n" + grounding + "\nGrounding rules: Use the fetched sources above as your primary source for any URL the moderator pasted. If a claim comes from a fetched source, cite its URL. Do not claim you could not open a URL that appears in Shared Grounding."
+            else:
+                system = grounding
+        text = CALLERS[provider](key, model, system, messages)
         return self._send(200, {"text": text, "model": model})
 
 
@@ -654,7 +803,8 @@ const CROSS_TEXT = "Cross-examination round. Read the other participants' most r
   "then state whether you are keeping or changing your position, and why. Do not agree just to be agreeable. " +
   "If you still think you are right, defend it.";
 const synthText = n => "Write a synthesis of the discussion so far for " + n + ": (1) what the participants agree on, " +
-  "(2) what is still in dispute, with the strongest case for each side, (3) your best overall answer, and " +
+  "(2) what is still in dispute, with the strongest case for each side, " +
+  "(3) your best overall answer, and " +
   "(4) what evidence or test would settle the open questions. Be fair to positions you argued against.";
 
 let cfg = null, conv = null, busy = 0;
@@ -912,7 +1062,8 @@ function render(){
     e.innerHTML = '<h2>Put a question to the table</h2>' +
       '<p>All the models answer on their own first, without seeing each other. ' +
       'Then use <b>Cross-examine</b> to have them critique one another, keep questioning them yourself, ' +
-      'and ask one for a <b>synthesis</b> when the argument has run its course.</p>';
+      'and ask one for a <b>synthesis</b> when the argument has run its course.</p>' +
+      '<p>Paste a URL in your message and Roundtable will fetch it once and share the same text with all models, so Meta is not left blind.</p>';
     inner.append(e); return;
   }
   let grid = null;
